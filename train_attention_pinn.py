@@ -478,6 +478,13 @@ def infer(args):
 # endregion
 
 # region 6. 多工况训练、分项损失日志、验证及早停
+def format_metrics(metrics):
+    """终端日志中的浮点指标保留 4 位有效数字。"""
+    values = {name: float(f'{value:.4g}') if isinstance(value, float) else value
+              for name, value in metrics.items()}
+    return json.dumps(values, ensure_ascii=False)
+
+
 def train(args):
     validate_split_paths(args.train, args.val, args.test)
     training_cases = [load_case(path, args.device) for path in collect_case_paths(args.train)]
@@ -564,7 +571,7 @@ def train(args):
             log_file.flush()
             
             if epoch == 0 or (epoch+1) % 10 == 0 or epoch+1 == args.epochs:
-                print(json.dumps(row, ensure_ascii=False), flush=True)
+                print(format_metrics(row), flush=True)
             if validation_cases and epochs_without_improvement >= args.patience:
                 print(f'early stop: epoch {epoch+1}')
                 break
@@ -576,7 +583,7 @@ def train(args):
     if args.test:
         for path in collect_case_paths(args.test):
             metrics = evaluate(model, load_case(path, args.device), scales)
-            print(path, json.dumps(metrics, ensure_ascii=False))
+            print(path, format_metrics(metrics))
     print('loss history:', log_path)
 
 
