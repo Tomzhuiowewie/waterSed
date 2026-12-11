@@ -1,0 +1,52 @@
+data:
+  train: ./data/pinn_split_T2020_val_T2025_test/train
+  val: ./data/pinn_split_T2020_val_T2025_test/val
+  test: ./data/pinn_split_T2020_val_T2025_test/test
+  infer: null
+
+model:
+  width: 128
+  heads: 4
+  layers: 2
+
+training:
+  epochs: 200
+  lr: 0.0005
+  case_batch_size: 4
+  patience: 50
+
+sampling:
+  data_points: 2048
+  sediment_intervals: 1024
+  physics_volumes: 512
+  boundary_points: 256
+  max_space_cells: 4
+  max_time_intervals: 4
+
+physics:
+  physics_weight: 1.0
+  geometry_weight: 1.0
+
+loss:
+  h: 1.0
+  z_aux: 0.1
+  q: 1.0
+  qs: 1.0
+  mb: 1.0
+  continuity: 1.0
+  momentum: 1.0
+  exner: 1.0
+  bc: 1.0
+  geometry: 1.0
+  wet: 1.0
+
+runtime:
+  device: auto
+  seed: 42
+  threads: 1
+
+output:
+  checkpoint: null
+  pred_out: prediction.npz
+  out: out/model_A_T2020_val_T2025_test.pt
+  log: null

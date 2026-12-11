@@ -1,0 +1,5 @@
+/.vscode
+/1_export_hecras_csv.py
+/2_csv_to_pinn_npz.py
+/out
+/__pycache__
