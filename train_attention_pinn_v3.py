@@ -166,7 +166,19 @@ class CoordinateOperator(nn.Module):
         mass_per_length = time_gate * self.s['mb'] * self.mb(hidden)[:, 0]
         return level, discharge, mass_per_length
 
-    def paired_flux(self, case_data, face_x, time, context):
+    def face_geometry(self, case_data, position):
+        section_x = case_data['x']
+        geometry = {
+            key: interpolate_section_features(section_x, case_data[key], position)
+            for key in ('y', 'bed0', 'bed_weight')
+        }
+        geometry['rho_d'] = interpolate_section_features(
+            section_x, case_data['rho_d'][:, None], position)[:, 0]
+        # 使用单位河长河段，将 kg/m 数值作为该河段的床沙质量。
+        geometry['L'] = torch.ones_like(position)
+        return geometry
+
+    def paired_flux(self, case_data, face_x, time, context, *, face_geometry=None):
         """用界面上的预测水力状态计算瞬时输沙率。"""
         scales = self.s
         hidden = self.paired_features(case_data, face_x, time, context)
@@ -174,16 +186,13 @@ class CoordinateOperator(nn.Module):
         flux_parts = []
         for start in range(0, len(face_x), 2048):
             chunk = slice(start, start + 2048)
-            position = face_x[chunk]
-            section_x = case_data['x']
-            geometry = {
-                key: interpolate_section_features(section_x, case_data[key], position)
-                for key in ('y', 'bed0', 'bed_weight')
-            }
-            geometry['rho_d'] = interpolate_section_features(
-                section_x, case_data['rho_d'][:, None], position)[:, 0]
-            # 使用单位河长河段，将 kg/m 数值作为该河段的床沙质量。
-            geometry['L'] = torch.ones_like(position)
+            if face_geometry is None:
+                geometry = self.face_geometry(case_data, face_x[chunk])
+            else:
+                # flux() ?????????????????????
+                indices = torch.arange(start, min(start + 2048, len(face_x)), device=face_x.device)
+                indices = indices % len(case_data['xf'])
+                geometry = {key: values[indices] for key, values in face_geometry.items()}
             weight = geometry['bed_weight']
             geometry['bed_weight'] = weight / trapezoidal_integral(weight, geometry['y'])[:, None]
             area, radius, bed = calculate_hydraulics(geometry, level[chunk], mass_per_length[chunk])
@@ -220,16 +229,19 @@ class CoordinateOperator(nn.Module):
         mass_per_length = time_gate * scales['mb'] * self.mb(hidden)[..., 0]
         return water_level, discharge, mass_per_length
 
-    def flux(self, case_data, query_time, context):
+    def flux(self, case_data, query_time, context, *, face_geometry=None):
         """在原生 N+1 个控制体界面预测瞬时模型通量 [U,N+1]"""
         faces = case_data['xf']
         positions = faces[None, :].expand(len(query_time), -1)
         times = query_time[:, None].expand_as(positions)
-        return self.paired_flux(case_data, positions.flatten(), times.flatten(), context).reshape_as(positions)
+        return self.paired_flux(
+            case_data, positions.flatten(), times.flatten(), context, face_geometry=face_geometry
+        ).reshape_as(positions)
 
-    def predict(self, case_data, time):
+    def predict(self, case_data, time, *, context=None, face_geometry=None):
         """输出 Z/Q/Mb [U,N] 与时段平均 Qs [U-1,N+1]"""
-        context = self.context(case_data)
+        if context is None:
+            context = self.context(case_data)
         water_level, discharge, mass_per_length = self.centers(case_data, case_data['x'], time, context)
         bed_mass = mass_per_length * case_data['L']
         # 三点 Gauss 时间平均, 匹配 HEC-RAS 累计输沙质量差分标签
@@ -238,7 +250,7 @@ class CoordinateOperator(nn.Module):
         gauss_nodes = time.new_tensor([-math.sqrt(.6), 0, math.sqrt(.6)])
         gauss_weights = time.new_tensor([5/18, 8/18, 5/18])
         quadrature_times = (middle_time[:, None] + half_interval[:, None] * gauss_nodes).flatten()
-        flux_at_nodes = self.flux(case_data, quadrature_times, context).reshape(len(middle_time), 3, -1)
+        flux_at_nodes = self.flux(case_data, quadrature_times, context, face_geometry=face_geometry).reshape(len(middle_time), 3, -1)
         mean_flux = (flux_at_nodes * gauss_weights[None, :, None]).sum(dim=1)
         return water_level, discharge, bed_mass, mean_flux
 
@@ -246,10 +258,14 @@ class CoordinateOperator(nn.Module):
 def predict_full_case(model, case_data):
     """全历时查询, 按 16 区间分块, 去掉重复端点"""
     time = case_data['t']
+    context = model.context(case_data)
+    face_geometry = model.face_geometry(case_data, case_data['xf'])
     level_parts, discharge_parts, mass_parts, flux_parts = [], [], [], []
     for start in range(0, len(time)-1, 16):
         end = min(start + 16, len(time)-1)
-        level, discharge, mass, flux = model.predict(case_data, time[start:end+1])
+        level, discharge, mass, flux = model.predict(
+            case_data, time[start:end+1], context=context, face_geometry=face_geometry
+        )
         skip = 0 if start == 0 else 1
         level_parts.append(level[skip:])
         discharge_parts.append(discharge[skip:])
@@ -501,7 +517,7 @@ def format_metrics(metrics):
     return json.dumps(values, ensure_ascii=False)
 
 
-def train(args):
+def train(args, *, validation_interval=1):
     validate_split_paths(args.train, args.val, args.test)
     training_cases = [load_case(path, args.device) for path in collect_case_paths(args.train)]
     validation_cases = ([load_case(path, args.device) for path in collect_case_paths(args.val)]
@@ -516,7 +532,7 @@ def train(args):
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     
     best_validation_score = float('inf')
-    epochs_without_improvement = 0
+    best_validation_epoch = 0
     log_path = args.log or str(Path(args.out).with_suffix('.losses.csv'))
 
     def save_checkpoint():
@@ -557,7 +573,8 @@ def train(args):
             model.eval()
             validation_score = None
             validation_metrics = {}
-            if validation_cases:
+            validation_due = (epoch + 1) % validation_interval == 0 or epoch + 1 == args.epochs
+            if validation_cases and validation_due:
                 case_metrics = [evaluate(model, case, scales) for case in validation_cases]
                 validation_score = sum(metrics['score'] for metrics in case_metrics) / len(case_metrics)
                 for name in case_metrics[0]:
@@ -566,14 +583,12 @@ def train(args):
                     values = [metrics[name] for metrics in case_metrics]
                     validation_metrics[f'val_{name}'] = (max(values) if name == 'Exner_max_kg'
                                                          else sum(values) / len(values))
-            if validation_score is None:
+            if not validation_cases:
                 save_checkpoint()
-            elif validation_score < best_validation_score:
+            elif validation_score is not None and validation_score < best_validation_score:
                 best_validation_score = validation_score
-                epochs_without_improvement = 0
+                best_validation_epoch = epoch + 1
                 save_checkpoint()
-            else:
-                epochs_without_improvement += 1
 
             row = {'epoch': epoch+1, 'case_samples': number_samples,
                    'total': total_loss/number_samples, 'validation': validation_score}
@@ -581,14 +596,23 @@ def train(args):
             row.update(validation_metrics)
             
             if log_writer is None:
-                log_writer = csv.DictWriter(log_file, fieldnames=list(row))
+                fields = list(row)
+                if validation_cases and not validation_due:
+                    fields.extend(f'val_{name}' for name in (
+                        'h_RMSE_m', 'Z_RMSE_m', 'Q_RMSE_m3s', 'Qs_RMSE_kgs', 'Mb_RMSE_kg',
+                        'Exner_max_kg', 'h_relative_L2', 'Q_relative_L2', 'Qs_relative_L2',
+                        'mb_relative_L2', 'mean_relative_L2',
+                    ))
+                    if all('bed_true' in case for case in validation_cases):
+                        fields.append('val_bed_RMSE_m')
+                log_writer = csv.DictWriter(log_file, fieldnames=fields)
                 log_writer.writeheader()
             log_writer.writerow(row)
             log_file.flush()
             
             if epoch == 0 or (epoch+1) % 10 == 0 or epoch+1 == args.epochs:
                 print(format_metrics(row), flush=True)
-            if validation_cases and epochs_without_improvement >= args.patience:
+            if validation_score is not None and epoch + 1 - best_validation_epoch >= args.patience:
                 print(f'early stop: epoch {epoch+1}')
                 break
 
@@ -606,7 +630,7 @@ def train(args):
 # endregion
 
 # region 7. 命令行入口
-def main():
+def main(*, validation_interval=5):
     cfg, inference_mode = load_config(MODEL_KIND, __doc__)
     if not inference_mode:
         a1_output = Path(__file__).resolve().parents[1] / 'out' / 'model_A_T2020_val_T2025_test.pt'
@@ -625,7 +649,7 @@ def main():
         config_path.parent.mkdir(parents=True, exist_ok=True)
         args.experiment_config = OmegaConf.to_container(cfg, resolve=True)
         OmegaConf.save(cfg, config_path, resolve=True)
-        train(args)
+        train(args, validation_interval=validation_interval)
 
 
 if __name__ == '__main__':
