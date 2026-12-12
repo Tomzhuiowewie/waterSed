@@ -16,7 +16,7 @@ from dataset import load_case, collect_case_paths, compute_scales, validate_spli
 from geometry import (TerrainEncoder, section_static_features, update_bed_geometry,
                       interpolate_section_features, calculate_hydraulics, trapezoidal_integral)
 from pde import (update_bed_mass, mean_square, sampled_water_residuals,
-                 sampled_exner_residuals)
+                 sampled_exner_residuals, expand_boxes)
 
 # region 1. 模型标识
 MODEL_KIND = 'A3'
@@ -39,14 +39,17 @@ class AttentionBlock(nn.Module):
         self.n2 = nn.LayerNorm(hidden_dim)
         self.ff = make_mlp(hidden_dim, hidden_dim, 2 * hidden_dim)
 
-    def forward(self, query, key_value, mask=None):
-        # 添加批次维度：[1,Lq,H] 与 [1,Lkv,H]
+    def forward(self, query, key_value, mask=None, *, key_padding_mask=None):
+        single = query.ndim == 2
+        if single:
+            query, key_value = query[None], key_value[None]
         attention_output, _ = self.attn(
-            query[None], key_value[None], key_value[None],
-            attn_mask=mask, need_weights=False,
+            query, key_value, key_value, attn_mask=mask,
+            key_padding_mask=key_padding_mask, need_weights=False,
         )
-        hidden = self.n1(query + attention_output[0])
-        return self.n2(hidden + self.ff(hidden))
+        hidden = self.n1(query + attention_output)
+        output = self.n2(hidden + self.ff(hidden))
+        return output[0] if single else output
 
 
 def boundary_tokens(case_data, scales):
@@ -123,7 +126,7 @@ class CoordinateOperator(nn.Module):
         key_value = torch.cat((initial_tokens, encoded_boundary_tokens), dim=0)
         return geometry_embedding, static_features, key_value
 
-    def paired_features(self, case_data, query_x, query_time, context):
+    def query_inputs(self, case_data, query_x, query_time, context):
         """成对查询 [K] x、[K] t -> [K,H], 不构造笛卡尔积"""
         scales = self.s
         geometry_embedding, static_features, key_value = context
@@ -134,16 +137,19 @@ class CoordinateOperator(nn.Module):
             2 * query_time / case_data['t'][-1] - 1,
         ), dim=-1)
         physical_coordinates = torch.stack((query_x / scales['xs'], query_time / scales['ts']), dim=-1)
-        query_features = torch.cat((fourier_features(normalized_coordinates),
+        return torch.cat((fourier_features(normalized_coordinates),
                                     physical_coordinates, local_geometry, local_static), dim=-1)
-        result = []
-        for query_chunk in query_features.split(2048):
-            query_embedding = self.query(query_chunk)
-            hidden = query_embedding
-            for attention_layer in self.cross:
-                hidden = attention_layer(hidden, key_value)
-            result.append(self.shared(torch.cat((hidden, query_embedding), dim=-1)))
-        return torch.cat(result, dim=0)
+
+    def decode_queries(self, inputs, tokens, mask=None):
+        query = self.query(inputs)
+        hidden = query
+        for layer in self.cross:
+            hidden = layer(hidden, tokens, key_padding_mask=mask)
+        return self.shared(torch.cat((hidden, query), dim=-1))
+
+    def paired_features(self, case_data, query_x, query_time, context):
+        inputs = self.query_inputs(case_data, query_x, query_time, context)
+        return torch.cat([self.decode_queries(chunk, context[2]) for chunk in inputs.split(2048)])
 
     def features(self, case_data, query_x, query_time, context):
         """训练使用成对查询"""
@@ -178,10 +184,11 @@ class CoordinateOperator(nn.Module):
         geometry['L'] = torch.ones_like(position)
         return geometry
 
-    def paired_flux(self, case_data, face_x, time, context, *, face_geometry=None):
+    def paired_flux(self, case_data, face_x, time, context, *, face_geometry=None, hidden=None):
         """用界面上的预测水力状态计算瞬时输沙率。"""
         scales = self.s
-        hidden = self.paired_features(case_data, face_x, time, context)
+        if hidden is None:
+            hidden = self.paired_features(case_data, face_x, time, context)
         level, discharge, mass_per_length = self.paired_water_states(case_data, face_x, time, hidden)
         flux_parts = []
         for start in range(0, len(face_x), 2048):
@@ -208,14 +215,19 @@ class CoordinateOperator(nn.Module):
 
     def paired_flux_average(self, case_data, face_x, time_start, time_end, context):
         """每个界面独立区间的三点 Gauss 平均：[K] -> [K] kg/s"""
+        positions, times, weights = self.flux_quadrature(face_x, time_start, time_end)
+        flux = self.paired_flux(case_data, positions.reshape(-1), times.reshape(-1), context).reshape(-1, 3)
+        return (flux * weights).sum(dim=-1)
+
+    @staticmethod
+    def flux_quadrature(face_x, time_start, time_end):
         middle_time = (time_start + time_end) / 2
         half_interval = (time_end - time_start) / 2
         nodes = middle_time.new_tensor([-math.sqrt(.6), 0, math.sqrt(.6)])
         weights = middle_time.new_tensor([5/18, 8/18, 5/18])
         times = middle_time[:, None] + half_interval[:, None] * nodes
         positions = face_x[:, None].expand(-1, 3)
-        flux = self.paired_flux(case_data, positions.reshape(-1), times.reshape(-1), context).reshape(-1, 3)
-        return (flux * weights).sum(dim=-1)
+        return positions, times, weights
 
     def centers(self, case_data, query_x, query_time, context):
         """预测中心 Z (m)、Q (m³/s)、mb (kg/m); 初值硬约束"""
@@ -339,15 +351,109 @@ def relative_mse(prediction, target, scale, reference_energy=None, eps=1e-6):
     return error_energy / reference_energy.clamp_min(eps)
 
 
-def calculate_losses(model, case_data, scales, args):
+def sample_case(case_data, args):
+    time, x, faces = case_data['t'], case_data['x'], case_data['xf']
+    device = x.device
+    ti, xi = sample_indices(len(time), len(x), args.data_points, device)
+    si, fi = sample_indices(len(time)-1, len(faces), args.sediment_intervals, device)
+    bq = torch.randint(len(time), (args.boundary_points,), device=device)
+    bz = torch.randint(len(time), (args.boundary_points,), device=device)
+    bs = torch.randint(len(time)-1, (args.boundary_points,), device=device)
+    water_boxes, sediment_boxes = sample_control_volumes(case_data, args.physics_volumes,
+                                                         args.max_space_cells, args.max_time_intervals)
+    return ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes
+
+
+class SampledPredictions:
+    """Index shared predictions on the native grids."""
+    def __init__(self, case, sample):
+        ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes = sample
+        _, wt, wx = expand_boxes(water_boxes)
+        _, st, sx = expand_boxes(sediment_boxes)
+        neighbors = wx[:, None] + wx.new_tensor([-1, 0, 1])
+        self.center_keys = self.combine(len(case['x']), (
+            (ti, xi), (bq, torch.zeros_like(bq)), (bz, torch.full_like(bz, len(case['x'])-1)),
+            (wt[:, None], neighbors), (wt[:, None]+1, neighbors), (st, sx), (st+1, sx),
+        ))
+        self.flux_keys = self.combine(len(case['xf']), (
+            (si, fi), (bs, torch.zeros_like(bs)), (st, sx), (st, sx+1),
+        ))
+
+    @staticmethod
+    def combine(width, indices):
+        return torch.cat([(t * width + x).flatten() for t, x in indices]).unique(sorted=True)
+
+    @staticmethod
+    def lookup(case, grid, keys, x, t):
+        index = (torch.searchsorted(case['t'], t.contiguous()) * len(case[grid])
+                 + torch.searchsorted(case[grid], x.contiguous()))
+        return torch.searchsorted(keys, index)
+
+    def paired_centers(self, case, x, t, context):
+        indices = self.lookup(case, 'x', self.center_keys, x, t)
+        return tuple(value[indices] for value in self.centers)
+
+    def paired_flux_average(self, case, x, start, end, context):
+        return self.flux[self.lookup(case, 'xf', self.flux_keys, x, start)]
+
+
+def calculate_batch_losses(model, cases, scales, args):
+    """Deduplicate native queries and batch the shared attention decoder."""
+    samples = [sample_case(case, args) for case in cases]
+    contexts = [model.context(case) for case in cases]
+    plans = [SampledPredictions(case, sample) for case, sample in zip(cases, samples)]
+    inputs, coordinates = [], []
+    for case, context, plan in zip(cases, contexts, plans):
+        nx, nf = len(case['x']), len(case['xf'])
+        x = case['x'][plan.center_keys % nx]
+        t = case['t'][plan.center_keys // nx]
+        fx = case['xf'][plan.flux_keys % nf]
+        interval = plan.flux_keys // nf
+        positions, times, weights = model.flux_quadrature(
+            fx, case['t'][interval], case['t'][interval + 1]
+        )
+        queries = torch.cat((x, positions.flatten()))
+        query_times = torch.cat((t, times.flatten()))
+        inputs.append(model.query_inputs(case, queries, query_times, context))
+        coordinates.append((x, t, positions, times, weights))
+
+    tokens = nn.utils.rnn.pad_sequence([context[2] for context in contexts], batch_first=True)
+    lengths = tokens.new_tensor([len(context[2]) for context in contexts], dtype=torch.long)
+    mask = torch.arange(tokens.shape[1], device=tokens.device)[None] >= lengths[:, None]
+    chunks = [[] for _ in cases]
+    for start in range(0, max(map(len, inputs)), 2048):
+        queries = [item[start:start+2048] for item in inputs]
+        padded = nn.utils.rnn.pad_sequence(queries, batch_first=True)
+        decoded = model.decode_queries(padded, tokens, mask)
+        for result, output, query in zip(chunks, decoded, queries):
+            result.append(output[:len(query)])
+
+    losses = []
+    for case, context, sample, plan, parts, coords in zip(
+        cases, contexts, samples, plans, chunks, coordinates
+    ):
+        x, t, positions, times, weights = coords
+        hidden = torch.cat(parts)
+        plan.centers = model.paired_water_states(case, x, t, hidden[:len(x)])
+        flux = model.paired_flux(case, positions.flatten(), times.flatten(),
+                                 context, hidden=hidden[len(x):])
+        plan.flux = (flux.reshape_as(times) * weights).sum(dim=-1)
+        losses.append(calculate_losses(plan, case, scales, args, sample=sample))
+    return losses
+
+
+def calculate_losses(model, case_data, scales, args, *, sample=None):
     """监督点、输沙区间、边界和物理控制体相互独立抽样"""
     energy = case_data['reference_energy']
     time, x, faces = case_data['t'], case_data['x'], case_data['xf']
-    device = x.device
-    context = model.context(case_data)
+    if sample is None:
+        sample = sample_case(case_data, args)
+        context = model.context(case_data)
+    else:
+        context = None
+    ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes = sample
 
     # 1. 水动力与床沙储量监督：[D] 独立时空点
-    ti, xi = sample_indices(len(time), len(x), args.data_points, device)
     level, discharge, mass_per_length = model.paired_centers(case_data, x[xi], time[ti], context)
     level_ref = case_data['Z'][ti, xi]
     mass_ref = case_data['Mb'][ti, xi]
@@ -369,14 +475,10 @@ def calculate_losses(model, case_data, scales, args):
     loss_wet_data = mean_square(torch.relu(0.01 - depth) / scales['h'])
 
     # 2. 独立泥沙监督：[S] 原生界面与原生时间区间
-    si, fi = sample_indices(len(time)-1, len(faces), args.sediment_intervals, device)
     flux = model.paired_flux_average(case_data, faces[fi], time[si], time[si+1], context)
     loss_Qs = relative_mse(flux, case_data['Qs_avg'][si, fi], scales['qs'], energy['Qs'])
 
     # 3. 独立边界监督水动力端点与来沙区间分别采样
-    bq = torch.randint(len(time), (args.boundary_points,), device=device)
-    bz = torch.randint(len(time), (args.boundary_points,), device=device)
-    bs = torch.randint(len(time)-1, (args.boundary_points,), device=device)
     _, upstream_q, _ = model.paired_centers(case_data, x[0].expand_as(time[bq]), time[bq], context)
     downstream_z, _, _ = model.paired_centers(case_data, x[-1].expand_as(time[bz]), time[bz], context)
     upstream_qs = model.paired_flux_average(case_data, faces[0].expand_as(time[bs]), time[bs], time[bs+1], context)
@@ -392,8 +494,6 @@ def calculate_losses(model, case_data, scales, args):
     )
 
     # 4. 物理控制体独立于监督点; 原生离散残差在矩形区域内求和
-    water_boxes, sediment_boxes = sample_control_volumes(case_data, args.physics_volumes,
-                                                         args.max_space_cells, args.max_time_intervals)
     loss_continuity, loss_momentum, loss_wet_physics = sampled_water_residuals(
         model, case_data, scales, context, water_boxes)
     loss_exner = sampled_exner_residuals(model, case_data, scales, context, sediment_boxes)
@@ -540,7 +640,7 @@ def train(args, *, validation_interval=1):
                     'config': model_config, 'state': model.state_dict(),
                     'experiment_config': getattr(args, 'experiment_config', None)}, args.out)
 
-    # 每轮随机打乱工况; 每批多个工况累积梯度后更新一次
+    # 每轮随机打乱工况，每批平均损失后统一反传并更新一次。
     with open(log_path, 'w', newline='', encoding='utf-8') as log_file:
         log_writer = None
         for epoch in range(args.epochs):
@@ -552,19 +652,20 @@ def train(args, *, validation_interval=1):
             for batch_start in range(0, len(training_cases), args.case_batch_size):
                 case_batch = training_cases[batch_start:batch_start+args.case_batch_size]
                 optimizer.zero_grad(set_to_none=True)
-                for case_data in case_batch:
-                    loss_terms = calculate_losses(model, case_data, scales, args)
-                    loss = weighted_total_loss(loss_terms, args)
-                    if not torch.isfinite(loss):
-                        raise FloatingPointError('损失非有限; 检查数据、时间步和水深')
+                batch_terms = calculate_batch_losses(model, case_batch, scales, args)
+                batch_losses = torch.stack([weighted_total_loss(terms, args) for terms in batch_terms])
+                if not torch.isfinite(batch_losses).all():
+                    raise FloatingPointError('Non-finite case loss')
+                batch_losses.mean().backward()
+                total_loss += batch_losses.detach().sum().item()
+                number_samples += len(case_batch)
 
-                    # 每工况独立反传, 避免同时保留所有工况的计算图
-                    (loss / len(case_batch)).backward()
-                    total_loss += loss.item()
-                    number_samples += 1
-
-                    for name, value in loss_terms.items():
-                        accumulated_losses[name] = accumulated_losses.get(name, 0.) + value.item()
+                names = list(batch_terms[0])
+                values = torch.stack([
+                    torch.stack([terms[name].detach() for name in names]) for terms in batch_terms
+                ]).sum(dim=0).tolist()
+                for name, value in zip(names, values):
+                    accumulated_losses[name] = accumulated_losses.get(name, 0.) + value
 
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, error_if_nonfinite=True)
                 optimizer.step()
