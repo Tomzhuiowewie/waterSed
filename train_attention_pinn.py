@@ -50,47 +50,24 @@ class AttentionBlock(nn.Module):
 
 
 def boundary_tokens(case_data, scales):
-    """构造九维边界特征，包含状态、累计输运和变化率。"""
+    """Build boundary tokens and their availability times."""
     time = case_data['t']
-    q, z, qs = case_data['bc_q'], case_data['bc_z'], case_data['bc_qs']
-    dt = time.diff()
     reference_bed = case_data['bed0'][-1].min()
     middle_time = (time[:-1] + time[1:]) / 2
-
-    def backward_rate(values, times):
-        rate = torch.zeros_like(values)
-        rate[1:] = values.diff() / times.diff()
-        return rate
-
-    water_volume = torch.cat((time.new_zeros(1),
-                              (0.5 * (q[:-1] + q[1:]) * dt).cumsum(dim=0)))
-    interval_mass = qs * dt
-    sediment_mass = interval_mass.cumsum(dim=0) - 0.5 * interval_mass
-    dq = backward_rate(q, time)
-    dz = backward_rate(z, time)
-    dqs = backward_rate(qs, middle_time)
-
     endpoint_zeros = torch.zeros_like(time)
     water_tokens = torch.stack((
         time / scales['ts'], time / time[-1],
-        q / scales['q'],
-        (z - reference_bed) / scales['h'],
+        case_data['bc_q'] / scales['q'],
+        (case_data['bc_z'] - reference_bed) / scales['h'],
         endpoint_zeros, endpoint_zeros,
-        water_volume / (scales['q'] * scales['ts']),
-        dq * scales['dt'] / scales['q'],
-        dz * scales['dt'] / scales['h'],
     ), dim=-1)
     interval_zeros = torch.zeros_like(middle_time)
     sediment_tokens = torch.stack((
         middle_time / scales['ts'], middle_time / time[-1],
         interval_zeros, interval_zeros,
-        qs / scales['qs'], torch.ones_like(middle_time),
-        sediment_mass / (scales['qs'] * scales['ts']),
-        dqs * scales['dt'] / scales['qs'],
-        interval_zeros,
+        case_data['bc_qs'] / scales['qs'], torch.ones_like(middle_time),
     ), dim=-1)
     tokens = torch.cat((water_tokens, sediment_tokens), dim=0)
-    # 区间平均量在区间末可用; B 按该时间筛选历史
     available_time = torch.cat((time, time[1:]))
     return tokens, available_time
 
@@ -119,7 +96,7 @@ class CoordinateOperator(nn.Module):
         self.geo = TerrainEncoder(hidden_dim)
         # 地形 H + 静态特征 7 + 初始水位/流量 2
         self.ic = make_mlp(hidden_dim + 9, hidden_dim, hidden_dim)
-        self.bc = make_mlp(9, hidden_dim, hidden_dim)
+        self.bc = make_mlp(6, hidden_dim, hidden_dim)
         # Fourier 14 + 物理尺度坐标 2 + 地形 H + 静态特征 7
         self.query = make_mlp(14 + 2 + hidden_dim + 7, hidden_dim, hidden_dim)
         self.cross = nn.ModuleList(AttentionBlock(hidden_dim, heads) for _ in range(layers))

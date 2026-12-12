@@ -37,6 +37,9 @@ loss:
   momentum: 1.0
   exner: 1.0
   bc: 1.0
+  bc_q: 1.0
+  bc_z: 1.0
+  bc_qs: 1.2
   geometry: 1.0
   wet: 1.0
 
@@ -48,5 +51,5 @@ runtime:
 output:
   checkpoint: null
   pred_out: prediction.npz
-  out: out/model_A_T2020_val_T2025_test.pt
+  out: out/model_A4_T2020_val_T2025_test.pt
   log: null

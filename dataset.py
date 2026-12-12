@@ -122,9 +122,15 @@ def compute_scales(training_cases):
     length_scale = max(mean_absolute([case['L'] for case in training_cases]), 1.)
     bed_mass_scale = max(mean_absolute([case['Mb']/case['L'] for case in training_cases]),
                          sediment_flux_scale*time_step_scale/length_scale, 1.)
+    # 单位河长床沙质量的区间变化率，单位 kg/(m·s)。
+    bed_mass_rate_scale = mean_absolute([
+        case['Mb'].diff(dim=0) / (case['t'].diff()[:, None] * case['L'])
+        for case in training_cases
+    ])
     return {
         'q': discharge_scale, 'qs': sediment_flux_scale, 'h': depth_scale,
         'dt': time_step_scale, 'dx': length_scale, 'mb': bed_mass_scale,
+        'mb_rate': bed_mass_rate_scale,
         'ts': max(mean_absolute([case['t'][-1:] for case in training_cases]), 1.),
         'xs': max(mean_absolute([case['xf'][-1:] for case in training_cases]), 1.),
         'a': max(mean_absolute([calculate_hydraulics(case,case['Z'],case['Mb'])[0]

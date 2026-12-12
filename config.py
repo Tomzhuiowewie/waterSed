@@ -8,6 +8,7 @@ from omegaconf import OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
 DEFAULT_CONFIG = Path(__file__).with_name('config') / 'train_attention_pinn.yaml'
+BOUNDARY_LOSS_DEFAULTS = dict(bc_q=1.0, bc_z=1.0, bc_qs=1.0)
 
 
 def validate_config(cfg, inference_mode):
@@ -49,6 +50,8 @@ def load_config(model_kind, description, *, default_path=DEFAULT_CONFIG):
                 for key, value in group.items():
                     if value is not None and not Path(value).is_absolute():
                         group[key] = str(project_root / value)
+        for key, value in BOUNDARY_LOSS_DEFAULTS.items():
+            cfg.loss.setdefault(key, value)
         OmegaConf.set_struct(cfg, True)
         cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(cli.overrides))
         if cfg.runtime.device == 'auto':
@@ -67,4 +70,6 @@ def flatten_config(cfg):
     fields = {key: value for section, group in cfg.items() if section != 'loss'
               for key, value in group.items()}
     fields.update({f'loss_{key}': value for key, value in cfg.loss.items()})
+    for key, value in BOUNDARY_LOSS_DEFAULTS.items():
+        fields.setdefault(f'loss_{key}', value)
     return SimpleNamespace(**fields)

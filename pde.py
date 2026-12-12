@@ -97,6 +97,14 @@ def update_bed_mass(bed_mass, sediment_flux, delta_t):
     return bed_mass - delta_t * net_outflow
 
 
+def exner_mass_scale(scales, length, duration):
+    """用控制体时段内的特征输沙质量归一化 Exner 残差。"""
+    if 'mb_rate' in scales:
+        return duration * (scales['mb_rate'] * length + scales['qs'])
+    # A3 等已有 checkpoint 使用原归一化尺度。
+    return scales['mb'] * length + duration * scales['qs']
+
+
 def exner_equation(case_data, scales, bed_mass, sediment_flux, delta_t):
     """方案 A：Exner 软约束，积分残差单位 kg。
 
@@ -105,7 +113,7 @@ def exner_equation(case_data, scales, bed_mass, sediment_flux, delta_t):
     """
     expected_mass = update_bed_mass(bed_mass[:-1], sediment_flux, delta_t)
     residual = bed_mass[1:] - expected_mass
-    mass_scale = scales['mb'] * case_data['L'] + delta_t * scales['qs']
+    mass_scale = exner_mass_scale(scales, case_data['L'], delta_t)
     return mean_square(residual / mass_scale)
 
 
@@ -241,5 +249,5 @@ def sampled_exner_residuals(model, case_data, scales, context, boxes):
     start,end,left,right = boxes.unbind(1)
     box_length = case_data['xf'][right+1]-case_data['xf'][left]
     box_dt = case_data['t'][end]-case_data['t'][start]
-    scale = scales['mb']*box_length+scales['qs']*box_dt
+    scale = exner_mass_scale(scales, box_length, box_dt)
     return mean_square(sum_by_box(residual,owner,len(boxes))/scale)
