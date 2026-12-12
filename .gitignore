@@ -3,3 +3,6 @@
 /2_csv_to_pinn_npz.py
 /out
 /__pycache__
+/utils
+/fast*
+/analyze*

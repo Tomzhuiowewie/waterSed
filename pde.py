@@ -99,10 +99,12 @@ def update_bed_mass(bed_mass, sediment_flux, delta_t):
 
 def exner_mass_scale(scales, length, duration):
     """用控制体时段内的特征输沙质量归一化 Exner 残差。"""
-    if 'mb_rate' in scales:
+    mode = scales.get('exner_normalization', int('mb_rate' in scales))
+    if mode == 1:
         return duration * (scales['mb_rate'] * length + scales['qs'])
-    # A3 等已有 checkpoint 使用原归一化尺度。
-    return scales['mb'] * length + duration * scales['qs']
+    if mode == 0:
+        return scales['mb'] * length + duration * scales['qs']
+    raise ValueError(f'Unknown Exner normalization mode: {mode}')
 
 
 def exner_equation(case_data, scales, bed_mass, sediment_flux, delta_t):

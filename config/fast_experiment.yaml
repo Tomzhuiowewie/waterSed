@@ -1,0 +1,39 @@
+checkpoint: out/model_A3_T2020_val_T2025_test.pt
+output_dir: experiment/out/fast_experiment
+
+training:
+  epochs: 10
+  lr: 0.00005
+  freeze_scope: decoder
+  case_batch_size: 4
+  seed: 42
+
+sampling:
+  data_points: 512
+  sediment_intervals: 256
+  physics_volumes: 128
+  boundary_points: 64
+  mb_rate_points: 256
+  max_space_cells: 4
+  max_time_intervals: 4
+
+validation:
+  fixed_sampling: true
+  data_points: 4096
+  sediment_intervals: 2048
+  mb_rate_points: 2048
+  seed: 10042
+  full_validation_at_end: true
+
+gradient_alignment: true
+successive_halving: []
+
+experiments:
+  F0:
+    loss.mb_rate: 0.0
+  F1:
+    loss.mb_rate: 0.01
+  F2:
+    loss.mb_rate: 0.1
+  F3:
+    loss.mb_rate: 0.5

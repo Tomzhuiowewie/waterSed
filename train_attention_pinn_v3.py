@@ -332,7 +332,7 @@ def prepare_reference_energy(case_data, scales):
         depth_energy_sum += (depth_ref / scales['h']).square().sum()
 
     reference_bed = case_data['bed0'][-1].amin()
-    return {
+    energy = {
         'h': depth_energy_sum / mass_ref.numel(),
         'Q': mean_square(case_data['Q'] / scales['q']),
         'Qs': mean_square(case_data['Qs_avg'] / scales['qs']),
@@ -341,6 +341,12 @@ def prepare_reference_energy(case_data, scales):
         'bc_z': mean_square((case_data['bc_z'] - reference_bed) / scales['h']),
         'bc_qs': mean_square(case_data['bc_qs'] / scales['qs']),
     }
+    if 'mb_rate' in scales:
+        duration = case_data['t'].diff()[:, None]
+        rate = mass_ref.diff(dim=0) / (duration * case_data['L'])
+        energy['Mb_rate'] = mean_square(rate / scales['mb_rate'])
+    return energy
+
 
 
 def relative_mse(prediction, target, scale, reference_energy=None, eps=1e-6):
@@ -361,19 +367,28 @@ def sample_case(case_data, args):
     bs = torch.randint(len(time)-1, (args.boundary_points,), device=device)
     water_boxes, sediment_boxes = sample_control_volumes(case_data, args.physics_volumes,
                                                          args.max_space_cells, args.max_time_intervals)
-    return ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes
+    ri = rxi = torch.empty(0, dtype=torch.long, device=device)
+    if args.loss_mb_rate > 0:
+        generator = getattr(args, 'mb_rate_generator', None)
+        if generator is None:
+            # Keep fixed-sample analysis reproducible without advancing the case RNG.
+            state = torch.cuda.get_rng_state(device) if x.is_cuda else torch.get_rng_state()
+            generator = torch.Generator(device=device).set_state(state)
+        ri = torch.randint(len(time)-1, (args.mb_rate_points,), device=device, generator=generator)
+        rxi = torch.randint(len(x), (args.mb_rate_points,), device=device, generator=generator)
+    return ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes, ri, rxi
 
 
 class SampledPredictions:
     """Index shared predictions on the native grids."""
     def __init__(self, case, sample):
-        ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes = sample
+        ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes, ri, rxi = sample
         _, wt, wx = expand_boxes(water_boxes)
         _, st, sx = expand_boxes(sediment_boxes)
         neighbors = wx[:, None] + wx.new_tensor([-1, 0, 1])
         self.center_keys = self.combine(len(case['x']), (
             (ti, xi), (bq, torch.zeros_like(bq)), (bz, torch.full_like(bz, len(case['x'])-1)),
-            (wt[:, None], neighbors), (wt[:, None]+1, neighbors), (st, sx), (st+1, sx),
+            (wt[:, None], neighbors), (wt[:, None]+1, neighbors), (st, sx), (st+1, sx), (ri, rxi), (ri+1, rxi),
         ))
         self.flux_keys = self.combine(len(case['xf']), (
             (si, fi), (bs, torch.zeros_like(bs)), (st, sx), (st, sx+1),
@@ -442,6 +457,18 @@ def calculate_batch_losses(model, cases, scales, args):
     return losses
 
 
+def bed_mass_rate_supervision(model, case, scales, context, ri, xi):
+    start, end = case['t'][ri], case['t'][ri+1]
+    position = case['x'][xi]
+    _, _, mb_start = model.paired_centers(case, position, start, context)
+    _, _, mb_end = model.paired_centers(case, position, end, context)
+    duration = end - start
+    prediction = (mb_end - mb_start) / duration
+    reference = (case['Mb'][ri+1, xi] - case['Mb'][ri, xi]) / (duration * case['L'][xi])
+    return relative_mse(prediction, reference, scales['mb_rate'],
+                        case['reference_energy']['Mb_rate'])
+
+
 def calculate_losses(model, case_data, scales, args, *, sample=None):
     """监督点、输沙区间、边界和物理控制体相互独立抽样"""
     energy = case_data['reference_energy']
@@ -451,7 +478,7 @@ def calculate_losses(model, case_data, scales, args, *, sample=None):
         context = model.context(case_data)
     else:
         context = None
-    ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes = sample
+    ti, xi, si, fi, bq, bz, bs, water_boxes, sediment_boxes, ri, rxi = sample
 
     # 1. 水动力与床沙储量监督：[D] 独立时空点
     level, discharge, mass_per_length = model.paired_centers(case_data, x[xi], time[ti], context)
@@ -472,6 +499,9 @@ def calculate_losses(model, case_data, scales, args, *, sample=None):
     loss_z_aux = mean_square((level - level_ref) / scales['h'])
     loss_Q = relative_mse(discharge, case_data['Q'][ti, xi], scales['q'], energy['Q'])
     loss_Mb = relative_mse(mass_per_length, mass_ref / cell_length, scales['mb'], energy['Mb'])
+    loss_mb_rate = level.new_zeros(())
+    if args.loss_mb_rate > 0:
+        loss_mb_rate = bed_mass_rate_supervision(model, case_data, scales, context, ri, rxi)
     loss_wet_data = mean_square(torch.relu(0.01 - depth) / scales['h'])
 
     # 2. 独立泥沙监督：[S] 原生界面与原生时间区间
@@ -497,7 +527,7 @@ def calculate_losses(model, case_data, scales, args, *, sample=None):
     loss_continuity, loss_momentum, loss_wet_physics = sampled_water_residuals(
         model, case_data, scales, context, water_boxes)
     loss_exner = sampled_exner_residuals(model, case_data, scales, context, sediment_boxes)
-    return {'h': loss_h, 'Z_aux': loss_z_aux, 'Q': loss_Q, 'Qs': loss_Qs, 'Mb': loss_Mb,
+    return {'h': loss_h, 'Z_aux': loss_z_aux, 'Q': loss_Q, 'Qs': loss_Qs, 'Mb': loss_Mb, 'Mb_rate': loss_mb_rate,
             'continuity': loss_continuity, 'momentum': loss_momentum,
             'exner': loss_exner, 'bc': loss_bc, 'bc_q': loss_bc_q,
             'bc_z': loss_bc_z, 'bc_qs': loss_bc_qs, 'geometry': loss_geometry,
@@ -512,6 +542,7 @@ def weighted_total_loss(loss_terms, args):
         + args.loss_q * loss_terms['Q']
         + args.loss_qs * loss_terms['Qs']
         + args.loss_mb * loss_terms['Mb']
+        + args.loss_mb_rate * loss_terms['Mb_rate']
     )
     loss_physics = (
         args.loss_continuity * loss_terms['continuity']
@@ -576,6 +607,29 @@ def evaluate(model, case_data, scales):
                        for name, loss in relative_losses.items()}
     metrics.update(relative_errors)
     metrics['mean_relative_L2'] = sum(relative_errors.values()) / len(relative_errors)
+    rate_pred = mass.diff(dim=0) / (delta_t * cell_length)
+    rate_ref = mass_ref.diff(dim=0) / (delta_t * cell_length)
+    rate_error = rate_pred - rate_ref
+    metrics['mb_rate_relative_L2'] = (
+        rate_error.square().sum() / rate_ref.square().sum().clamp_min(1e-12)
+    ).sqrt().item()
+    metrics['mb_rate_RMSE_kg_m_s'] = mean_square(rate_error).sqrt().item()
+    pred_centered = rate_pred.flatten() - rate_pred.mean()
+    ref_centered = rate_ref.flatten() - rate_ref.mean()
+    metrics['mb_rate_correlation'] = (
+        pred_centered.dot(ref_centered)
+        / (pred_centered.norm() * ref_centered.norm()).clamp_min(1e-12)
+    ).item()
+    if 'mb_rate' in scales:
+        threshold = 0.01 * scales['mb_rate']
+        scour, deposit = rate_ref < -threshold, rate_ref > threshold
+        correct_scour = (scour & (rate_pred < -threshold)).sum()
+        correct_deposit = (deposit & (rate_pred > threshold)).sum()
+        metrics['mb_rate_sign_accuracy'] = (
+            (correct_scour + correct_deposit) / (scour.sum() + deposit.sum()).clamp_min(1)
+        ).item()
+        metrics['mb_rate_scour_recall'] = (correct_scour / scour.sum().clamp_min(1)).item()
+        metrics['mb_rate_deposit_recall'] = (correct_deposit / deposit.sum().clamp_min(1)).item()
     if bed_true is not None:
         metrics['bed_RMSE_m'] = (bed_error_sum / bed_true.numel()).sqrt().item()
     return metrics
@@ -624,6 +678,9 @@ def train(args, *, validation_interval=1):
                         if args.val else [])
     # 计算训练集的物理尺度, 供模型归一化
     scales = compute_scales(training_cases)
+    scales['exner_normalization'] = args.exner_normalization
+    if args.loss_mb_rate > 0:
+        args.mb_rate_generator = torch.Generator(device=args.device).manual_seed(args.seed + 1)
     for case_data in training_cases:
         case_data['reference_energy'] = prepare_reference_energy(case_data, scales)
     
@@ -703,6 +760,8 @@ def train(args, *, validation_interval=1):
                         'h_RMSE_m', 'Z_RMSE_m', 'Q_RMSE_m3s', 'Qs_RMSE_kgs', 'Mb_RMSE_kg',
                         'Exner_max_kg', 'h_relative_L2', 'Q_relative_L2', 'Qs_relative_L2',
                         'mb_relative_L2', 'mean_relative_L2',
+                        'mb_rate_relative_L2', 'mb_rate_RMSE_kg_m_s', 'mb_rate_correlation',
+                        'mb_rate_sign_accuracy', 'mb_rate_scour_recall', 'mb_rate_deposit_recall',
                     ))
                     if all('bed_true' in case for case in validation_cases):
                         fields.append('val_bed_RMSE_m')
@@ -731,7 +790,7 @@ def train(args, *, validation_interval=1):
 # endregion
 
 # region 7. 命令行入口
-def main(*, validation_interval=5):
+def main(*, validation_interval=1):
     cfg, inference_mode = load_config(MODEL_KIND, __doc__)
     if not inference_mode:
         a1_output = Path(__file__).resolve().parents[1] / 'out' / 'model_A_T2020_val_T2025_test.pt'

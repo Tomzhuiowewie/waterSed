@@ -26,7 +26,7 @@ from omegaconf import OmegaConf
 # region 1. 基础配置
 
 LOSS_NAMES = (
-    'h', 'Z_aux', 'Q', 'Qs', 'Mb',
+    'h', 'Z_aux', 'Q', 'Qs', 'Mb', 'Mb_rate',
     'continuity', 'momentum', 'exner',
     'bc_q', 'bc_z', 'bc_qs', 'geometry', 'wet'
 )
@@ -136,6 +136,7 @@ def weighted_components(losses, args):
         'Q': args.loss_q,
         'Qs': args.loss_qs,
         'Mb': args.loss_mb,
+        'Mb_rate': args.loss_mb_rate,
 
         'continuity': args.physics_weight * args.loss_continuity,
         'momentum': args.physics_weight * args.loss_momentum,
@@ -149,6 +150,10 @@ def weighted_components(losses, args):
         'bc_qs': args.loss_bc * args.loss_bc_qs,
     }
 
+    if 'Mb_rate' not in losses:
+        if args.loss_mb_rate:
+            raise ValueError('Selected module does not support Mb_rate supervision')
+        losses = {**losses, 'Mb_rate': losses['Mb'].new_zeros(())}
     return {
         name: losses[name] * weights[name]
         for name in LOSS_NAMES
@@ -299,14 +304,16 @@ def validation_losses(module, model, case, scales, args, seed):
 
 
 def collect_validation_gradients(
-    module, model, cases, scales, args, parameters
+    module, model, cases, scales, args, parameters, *, seed_base=None
 ):
     gradients = {}
+    if seed_base is None:
+        seed_base = args.seed + 10000
 
     for case_index, case in enumerate(cases):
         losses = validation_losses(
             module, model, case, scales, args,
-            seed=args.seed + 10000 + case_index
+            seed=seed_base + case_index
         )
 
         case_gradients = {}

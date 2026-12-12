@@ -28,6 +28,8 @@ def validate_config(cfg, inference_mode):
         raise ValueError('训练参数必须为正')
     if cfg.runtime.threads < 1:
         raise ValueError('threads 必须为正')
+    if cfg.physics.get('exner_normalization', 0) not in (0, 1):
+        raise ValueError('exner_normalization must be 0 or 1')
     if min(*cfg.loss.values(), *cfg.physics.values()) < 0:
         raise ValueError('损失权重不能为负')
 
@@ -52,6 +54,9 @@ def load_config(model_kind, description, *, default_path=DEFAULT_CONFIG):
                         group[key] = str(project_root / value)
         for key, value in BOUNDARY_LOSS_DEFAULTS.items():
             cfg.loss.setdefault(key, value)
+        cfg.loss.setdefault('mb_rate', 0.0)
+        cfg.sampling.setdefault('mb_rate_points', 1024)
+        cfg.physics.setdefault('exner_normalization', 0)
         OmegaConf.set_struct(cfg, True)
         cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(cli.overrides))
         if cfg.runtime.device == 'auto':
@@ -72,4 +77,7 @@ def flatten_config(cfg):
     fields.update({f'loss_{key}': value for key, value in cfg.loss.items()})
     for key, value in BOUNDARY_LOSS_DEFAULTS.items():
         fields.setdefault(f'loss_{key}', value)
+    fields.setdefault('loss_mb_rate', 0.0)
+    fields.setdefault('mb_rate_points', 1024)
+    fields.setdefault('exner_normalization', 0)
     return SimpleNamespace(**fields)
